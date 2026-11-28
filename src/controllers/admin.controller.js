@@ -4,16 +4,20 @@ const db      = require("../database/db");
 const { refundJob } = require("../services/refund.service");
 const razorpay = require("../config/razorpay"); // shared client (null if keys missing)
 const env     = require("../config/env");
-
+const { decrypt } = require("../utils/fieldCrypto");
 const SERVER_API_BASE = env.API_BASE_URL;
-
+const UPLOAD_SITE = process.env.UPLOAD_SITE_URL || "https://upload.snapprints.in";
+const newQrCode = () => crypto.randomBytes(8).toString("hex"); // 16 hex chars
 /* ===========================
    SHARED HELPERS — input cleaning / validation for machines & vendors
 =========================== */
 const MODULES = ["KIOSK", "SHOP"];
 const WEEK_DAYS = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"];
 const INSTITUTION_TYPES = ["COLLEGE", "UNIVERSITY", "SCHOOL", "COACHING", "SHOP", "OTHER"];
-
+const WITHDRAWAL_TRANSITIONS = {
+  PENDING:  ["APPROVED", "REJECTED"],
+  APPROVED: ["PAID", "REJECTED"],   // REJECTED here covers "bank transfer failed"
+};
 const has = (obj, key) => Object.prototype.hasOwnProperty.call(obj || {}, key);
 
 function badRequest(message) {
@@ -160,7 +164,7 @@ function buildLocationLabel(r) {
 // Expects aliases: m = machines, l = locations, v = vendors.
 const MACHINE_LOCATION_COLUMNS = `
   m.machine_id, m.name, m.module, m.status, m.is_print_locked, m.last_seen_at,
-  m.owner_vendor_id, m.printer_model,
+  m.owner_vendor_id, m.printer_model, m.qr_code,
   DATE_FORMAT(m.installed_at, '%Y-%m-%d') AS installed_at,
   COALESCE(v.business_name, v.full_name) AS vendor_name,
   l.name AS location_name, l.campus_name, l.building, l.floor, l.spot, l.landmark,
@@ -284,6 +288,7 @@ exports.createMachine = async (req, res) => {
 
     const apiKey = crypto.randomBytes(32).toString("hex");
     const hash   = await bcrypt.hash(apiKey, 10);
+    const qrCode = newQrCode();
 
     for (let attempt = 1; ; attempt++) {
       const conn = await db.getConnection();
@@ -303,8 +308,8 @@ exports.createMachine = async (req, res) => {
           `
           INSERT INTO machines
             (machine_id, name, module, location_id, owner_vendor_id,
-             status, assigned, api_key_hash, printer_model, installed_at)
-          VALUES (?, ?, ?, ?, ?, 'PENDING', FALSE, ?, ?, ?)
+             status, assigned, api_key_hash, printer_model, installed_at, qr_code)
+          VALUES (?, ?, ?, ?, ?, 'PENDING', FALSE, ?, ?, ?, ?)
           `,
           [
             machineId,
@@ -315,6 +320,7 @@ exports.createMachine = async (req, res) => {
             hash,
             machineFields.printer_model,
             machineFields.installed_at,
+            qrCode,
           ]
         );
 
@@ -336,6 +342,7 @@ exports.createMachine = async (req, res) => {
           machine: {
             machine_id: machineId,
             module,
+            qr_url: `${UPLOAD_SITE}/?q=${qrCode}`,
             location_label: buildLocationLabel({
               ...locationFields,
               location_name: locationFields.name,
@@ -350,7 +357,7 @@ exports.createMachine = async (req, res) => {
         });
       } catch (err) {
         await conn.rollback().catch(() => {});
-        const idClash = err.code === "ER_DUP_ENTRY" && /machine_id/.test(err.message || "");
+        const idClash = err.code === "ER_DUP_ENTRY" && /machine_id|qr_code/.test(err.message || "");
         if (idClash && attempt < 5) continue; // someone took that ID — try the next one
         throw err;
       } finally {
@@ -876,13 +883,13 @@ exports.getVendorDetail = async (req, res) => {
     `, [vendorId]);
 
     const [[bank]] = await db.query(
-      `SELECT * FROM bank_accounts WHERE vendor_id=? ORDER BY id DESC LIMIT 1`, [vendorId]
+      `SELECT * FROM account_number WHERE vendor_id=? ORDER BY id DESC LIMIT 1`, [vendorId]
     );
 
     res.json({
       vendor,
       machines: machines.map((m) => ({ ...m, location_label: buildLocationLabel(m) })),
-      bank: bank || null,
+      bank: bank ? { ...bank, account_number: decrypt(bank.account_number) } : null,
     });
   } catch (err) {
     console.error("GET VENDOR DETAIL ERROR:", err);
@@ -1071,7 +1078,12 @@ exports.updateWithdrawalStatus = async (req, res) => {
       await connection.rollback();
       return res.status(404).json({ error: "Withdrawal not found" });
     }
-
+    if (!WITHDRAWAL_TRANSITIONS[withdrawal.status]?.includes(status)) {
+      await connection.rollback();
+      return res.status(409).json({
+        error: `Cannot change a ${withdrawal.status} withdrawal to ${status}`,
+      });
+    }
     await connection.query(
       `UPDATE withdrawals
        SET status=?, remarks=?, approved_at=IF(?='APPROVED', NOW(), approved_at), approved_by=?

@@ -13,7 +13,7 @@ const convert = require("../services/convert.service");
 const { deleteJobFile } = require("../services/file.service");
 const { jobOwnerFilter } = require("../middleware/verifyCustomerToken");
 const { MAX_FILE_SIZE, EXT_TO_MIME, ALLOWED_LABEL } = require("../config/fileTypes");
-
+const { verifyUploadToken } = require("../utils/uploadToken");
 const MAX_COPIES = 100;
 const MAX_NAME_LENGTH = 200;
 
@@ -40,12 +40,16 @@ exports.createUploadUrl = async (req, res) => {
   try {
     if (!storage.isEnabled()) return res.status(503).json({ error: "Uploads are temporarily unavailable" });
 
-    const { fileName, machineId, color, paperSize, printSide } = req.body;
+    const { fileName, machineId, color, paperSize, printSide, uploadToken  } = req.body;
     const fileSize = Number(req.body.fileSize);
     const copies = parseCopies(req.body.copies);
-
+try {
+  machineId = verifyUploadToken(uploadToken);
+} catch {
+  return res.status(401).json({ error: "Session expired. Please scan the QR code again." });
+}
     if (!fileName || typeof fileName !== "string") return res.status(400).json({ error: "fileName is required" });
-    if (!machineId) return res.status(400).json({ error: "machineId is required" });
+     if (!machineId) return res.status(400).json({ error: "machineId is required" });
     if (!copies) return res.status(400).json({ error: `Copies must be between 1 and ${MAX_COPIES}` });
     if (!Number.isFinite(fileSize) || fileSize <= 0) return res.status(400).json({ error: "File is empty" });
     if (fileSize > MAX_FILE_SIZE) return res.status(413).json({ error: "File is larger than 50 MB" });

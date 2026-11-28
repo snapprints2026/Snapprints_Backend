@@ -63,4 +63,15 @@ async function refund(paymentId, amountRupees, notes = {}) {
   });
 }
 
-module.exports = { isEnabled, createOrder, verifySignature, fetchPaymentMethod, refund, keyId: env.RAZORPAY_KEY_ID };
+function verifyWebhookSignature(rawBody, signature) {
+  if (!env.RAZORPAY_WEBHOOK_SECRET || !signature) return false;
+  const expected = crypto
+    .createHmac("sha256", env.RAZORPAY_WEBHOOK_SECRET)
+    .update(rawBody)            // must be the raw Buffer, not parsed JSON
+    .digest("hex");
+  const a = Buffer.from(expected);
+  const b = Buffer.from(String(signature));
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+module.exports = { isEnabled, createOrder, verifySignature, verifyWebhookSignature, fetchPaymentMethod, refund, keyId: env.RAZORPAY_KEY_ID };

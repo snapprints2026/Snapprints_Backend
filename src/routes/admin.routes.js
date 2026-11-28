@@ -9,6 +9,7 @@ const { verifyAdminToken } = require("../middleware/verifyStaffToken");
    NOTE: these are currently NOT auth-protected. Once your admin frontend
    is sending a Bearer token, add `verifyAdminToken,` as the 2nd arg to each
    of these too — same as the new routes below. */
+router.use(verifyAdminToken);
 router.get("/stats", admin.getStats);
 router.post("/createmachine", admin.createMachine);
 router.get("/machines", admin.getMachines);

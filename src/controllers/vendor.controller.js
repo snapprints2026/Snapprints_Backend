@@ -1,6 +1,6 @@
 // controllers/vendor.controller.js
 const db = require("../database/db");
-
+const { encrypt, decrypt, maskAccount } = require("../utils/fieldCrypto");
 /* Whitelisted date-range conditions — never build these from raw user input. */
 function periodCondition(range) {
   switch (range) {
@@ -154,52 +154,112 @@ exports.getRevenueSummary = async (req, res) => {
    POST /api/vendor/bank-account
    Upsert — one bank account per vendor (matches bank_accounts schema).
 =========================== */
+// exports.upsertBankAccount = async (req, res) => {
+//   try {
+//     const { bankName, accountHolder, accountNumber, ifsc, branchName, accountType } = req.body;
+
+//     if (!bankName || !accountHolder || !accountNumber || !ifsc || !accountType) {
+//       return res.status(400).json({ error: "Missing required bank fields" });
+//     }
+//     if (!["SAVINGS", "CURRENT"].includes(accountType)) {
+//       return res.status(400).json({ error: "accountType must be SAVINGS or CURRENT" });
+//     }
+
+//     const [[existing]] = await db.query(`SELECT id FROM bank_accounts WHERE vendor_id=?`, [req.staff.id]);
+
+//     if (existing) {
+//       await db.query(
+//         `UPDATE bank_accounts
+//          SET bank_name=?, account_holder=?, account_number=?, ifsc=?, branch_name=?, account_type=?, verified=0
+//          WHERE id=?`,
+//         [bankName, accountHolder, accountNumber, ifsc, branchName || null, accountType, existing.id]
+//       );
+//     } else {
+//       await db.query(
+//         `INSERT INTO bank_accounts
+//          (vendor_id, bank_name, account_holder, account_number, ifsc, branch_name, account_type, verified)
+//          VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
+//         [req.staff.id, bankName, accountHolder, accountNumber, ifsc, branchName || null, accountType]
+//       );
+//     }
+
+//     res.json({ success: true });
+//   } catch (err) {
+//     console.error("BANK ACCOUNT UPSERT ERROR:", err);
+//     res.status(500).json({ error: "Failed to save bank account" });
+//   }
+// };
+
 exports.upsertBankAccount = async (req, res) => {
   try {
-    const { bankName, accountHolder, accountNumber, ifsc, branchName, accountType } = req.body;
+    const { bankName, accountHolder, accountNumber, branchName, accountType } = req.body;
+    const ifsc = String(req.body.ifsc || "").trim().toUpperCase();
+    const cleanNumber = accountNumber ? String(accountNumber).replace(/\s/g, "") : "";
 
-    if (!bankName || !accountHolder || !accountNumber || !ifsc || !accountType) {
+    const [[existing]] = await db.query(`SELECT id FROM bank_accounts WHERE vendor_id=?`, [req.staff.id]);
+
+    if (!bankName || !accountHolder || !ifsc || !accountType || (!existing && !cleanNumber)) {
       return res.status(400).json({ error: "Missing required bank fields" });
     }
     if (!["SAVINGS", "CURRENT"].includes(accountType)) {
       return res.status(400).json({ error: "accountType must be SAVINGS or CURRENT" });
     }
+    if (cleanNumber && !/^\d{9,18}$/.test(cleanNumber)) {
+      return res.status(400).json({ error: "Enter a valid account number" });
+    }
+    if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifsc)) {
+      return res.status(400).json({ error: "Enter a valid IFSC code" });
+    }
 
-    const [[existing]] = await db.query(`SELECT id FROM bank_accounts WHERE vendor_id=?`, [req.staff.id]);
+    const encNumber = cleanNumber ? encrypt(cleanNumber) : null;
 
     if (existing) {
       await db.query(
         `UPDATE bank_accounts
-         SET bank_name=?, account_holder=?, account_number=?, ifsc=?, branch_name=?, account_type=?, verified=0
+         SET bank_name=?, account_holder=?, account_number=COALESCE(?, account_number),
+             ifsc=?, branch_name=?, account_type=?, verified=0
          WHERE id=?`,
-        [bankName, accountHolder, accountNumber, ifsc, branchName || null, accountType, existing.id]
+        [bankName, accountHolder, encNumber, ifsc, branchName || null, accountType, existing.id]
       );
     } else {
       await db.query(
         `INSERT INTO bank_accounts
          (vendor_id, bank_name, account_holder, account_number, ifsc, branch_name, account_type, verified)
          VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
-        [req.staff.id, bankName, accountHolder, accountNumber, ifsc, branchName || null, accountType]
+        [req.staff.id, bankName, accountHolder, encNumber, ifsc, branchName || null, accountType]
       );
     }
-
     res.json({ success: true });
   } catch (err) {
     console.error("BANK ACCOUNT UPSERT ERROR:", err);
     res.status(500).json({ error: "Failed to save bank account" });
   }
 };
-
 /* ===========================
    GET /api/vendor/bank-account
 =========================== */
+// exports.getBankAccount = async (req, res) => {
+//   try {
+//     const [[bank]] = await db.query(
+//       `SELECT * FROM bank_accounts WHERE vendor_id=? ORDER BY id DESC LIMIT 1`,
+//       [req.staff.id]
+//     );
+//     res.json(bank || null);
+//   } catch (err) {
+//     console.error("GET BANK ACCOUNT ERROR:", err);
+//     res.status(500).json({ error: "Failed to fetch bank account" });
+//   }
+// };
+
 exports.getBankAccount = async (req, res) => {
   try {
     const [[bank]] = await db.query(
       `SELECT * FROM bank_accounts WHERE vendor_id=? ORDER BY id DESC LIMIT 1`,
       [req.staff.id]
     );
-    res.json(bank || null);
+    if (!bank) return res.json(null);
+    const { account_number, ...rest } = bank;
+    res.json({ ...rest, account_number: maskAccount(decrypt(account_number)) });  // last 4 only
   } catch (err) {
     console.error("GET BANK ACCOUNT ERROR:", err);
     res.status(500).json({ error: "Failed to fetch bank account" });
@@ -210,14 +270,31 @@ exports.getBankAccount = async (req, res) => {
    GET /api/vendor/balance
    Available = lifetime PRINTED revenue - (PENDING+APPROVED+PAID withdrawals)
 =========================== */
-async function computeBalance(vendorId) {
-  const [[totalsRow]] = await db.query(`
+// async function computeBalance(vendorId) {
+//   const [[totalsRow]] = await db.query(`
+//     SELECT COALESCE(SUM(p.amount),0) AS total_revenue
+//     FROM print_jobs p JOIN machines m ON m.machine_id=p.machine_id
+//     WHERE m.owner_vendor_id=? AND p.status='PRINTED'
+//   `, [vendorId]);
+
+//   const [[withdrawnRow]] = await db.query(`
+//     SELECT COALESCE(SUM(amount),0) AS total_withdrawn
+//     FROM withdrawals WHERE vendor_id=? AND status IN ('PENDING','APPROVED','PAID')
+//   `, [vendorId]);
+
+//   const totalRevenue   = Number(totalsRow.total_revenue);
+//   const totalWithdrawn = Number(withdrawnRow.total_withdrawn);
+//   return { totalRevenue, totalWithdrawn, available: totalRevenue - totalWithdrawn };
+// }
+
+async function computeBalance(vendorId, conn = db) {
+  const [[totalsRow]] = await conn.query(`
     SELECT COALESCE(SUM(p.amount),0) AS total_revenue
     FROM print_jobs p JOIN machines m ON m.machine_id=p.machine_id
     WHERE m.owner_vendor_id=? AND p.status='PRINTED'
   `, [vendorId]);
 
-  const [[withdrawnRow]] = await db.query(`
+  const [[withdrawnRow]] = await conn.query(`
     SELECT COALESCE(SUM(amount),0) AS total_withdrawn
     FROM withdrawals WHERE vendor_id=? AND status IN ('PENDING','APPROVED','PAID')
   `, [vendorId]);
@@ -239,31 +316,68 @@ exports.getAvailableBalance = async (req, res) => {
 /* ===========================
    POST /api/vendor/withdrawals   body: { amount }
 =========================== */
+// exports.requestWithdrawal = async (req, res) => {
+//   try {
+//     const amt = Number(req.body.amount);
+//     if (!amt || amt <= 0) return res.status(400).json({ error: "Enter a valid amount" });
+
+//     const [[bank]] = await db.query(`SELECT id FROM bank_accounts WHERE vendor_id=?`, [req.staff.id]);
+//     if (!bank) return res.status(400).json({ error: "Add your bank details before requesting a withdrawal" });
+
+//     const { available } = await computeBalance(req.staff.id);
+//     if (amt > available) {
+//       return res.status(400).json({ error: `Requested amount exceeds available balance (₹${available.toFixed(2)})` });
+//     }
+
+//     const [result] = await db.query(
+//       `INSERT INTO withdrawals (vendor_id, amount, status) VALUES (?, ?, 'PENDING')`,
+//       [req.staff.id, amt]
+//     );
+
+//     res.json({ success: true, withdrawalId: result.insertId });
+//   } catch (err) {
+//     console.error("REQUEST WITHDRAWAL ERROR:", err);
+//     res.status(500).json({ error: "Failed to submit withdrawal request" });
+//   }
+// };
+
 exports.requestWithdrawal = async (req, res) => {
+  const amt = Math.round(Number(req.body.amount) * 100) / 100;
+  if (!Number.isFinite(amt) || amt <= 0) return res.status(400).json({ error: "Enter a valid amount" });
+
+  const connection = await db.getConnection();
   try {
-    const amt = Number(req.body.amount);
-    if (!amt || amt <= 0) return res.status(400).json({ error: "Enter a valid amount" });
+    await connection.beginTransaction();
+    // Lock this vendor's row FIRST. A second request waits here until we commit,
+    // then sees the updated balance.
+    await connection.query(`SELECT id FROM vendors WHERE id=? FOR UPDATE`, [req.staff.id]);
 
-    const [[bank]] = await db.query(`SELECT id FROM bank_accounts WHERE vendor_id=?`, [req.staff.id]);
-    if (!bank) return res.status(400).json({ error: "Add your bank details before requesting a withdrawal" });
+    const [[bank]] = await connection.query(`SELECT id FROM bank_accounts WHERE vendor_id=?`, [req.staff.id]);
+    if (!bank) {
+      await connection.rollback();
+      return res.status(400).json({ error: "Add your bank details before requesting a withdrawal" });
+    }
 
-    const { available } = await computeBalance(req.staff.id);
+    const { available } = await computeBalance(req.staff.id, connection);
     if (amt > available) {
+      await connection.rollback();
       return res.status(400).json({ error: `Requested amount exceeds available balance (₹${available.toFixed(2)})` });
     }
 
-    const [result] = await db.query(
+    const [result] = await connection.query(
       `INSERT INTO withdrawals (vendor_id, amount, status) VALUES (?, ?, 'PENDING')`,
       [req.staff.id, amt]
     );
-
+    await connection.commit();
     res.json({ success: true, withdrawalId: result.insertId });
   } catch (err) {
+    await connection.rollback().catch(() => {});
     console.error("REQUEST WITHDRAWAL ERROR:", err);
     res.status(500).json({ error: "Failed to submit withdrawal request" });
+  } finally {
+    connection.release();
   }
 };
-
 /* ===========================
    GET /api/vendor/withdrawals
 =========================== */
