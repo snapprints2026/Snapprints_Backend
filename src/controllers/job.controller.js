@@ -46,8 +46,9 @@ exports.createUploadUrl = async (req, res) => {
     let machineId;
 try {
   machineId = verifyUploadToken(uploadToken);
-} catch {
-  return res.status(401).json({ error: "Session expired. Please scan the QR code again." });
+} catch (e) {
+  console.warn("UPLOAD TOKEN REJECTED:", e.message);
+  return res.status(403).json({ error: "Session expired. Please scan the QR code again." });
 }
     if (!fileName || typeof fileName !== "string") return res.status(400).json({ error: "fileName is required" });
      if (!machineId) return res.status(400).json({ error: "machineId is required" });
