@@ -40,9 +40,10 @@ exports.createUploadUrl = async (req, res) => {
   try {
     if (!storage.isEnabled()) return res.status(503).json({ error: "Uploads are temporarily unavailable" });
 
-    const { fileName, machineId, color, paperSize, printSide, uploadToken  } = req.body;
+    const { fileName, color, paperSize, printSide, uploadToken  } = req.body;
     const fileSize = Number(req.body.fileSize);
     const copies = parseCopies(req.body.copies);
+    let machineId;
 try {
   machineId = verifyUploadToken(uploadToken);
 } catch {
